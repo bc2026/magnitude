@@ -2597,6 +2597,24 @@ pub fn break_even(
 /// [`LinkCurve`] in `input.group_links`, rejecting any candidate where any rank's
 /// aligned mandatory weights + KV exceed its `vram_available_bytes`.
 pub fn solve_placement(input: &PlacementInput) -> Result<PlacementPlan, PlacementError> {
+    solve_placement_with(input, false)
+}
+
+/// Like [`solve_placement`], but when any multi-device group in `input.group_links`
+/// is feasible, the best such group wins even if a single device scores faster.
+/// Singletons are evaluated only when no group fits. Used when the user explicitly
+/// asks Magnitude to share a model across GPUs (e.g. two GPUs over plain PCIe,
+/// where the cost model would otherwise prefer one GPU plus host-memory streaming).
+pub fn solve_placement_prefer_groups(
+    input: &PlacementInput,
+) -> Result<PlacementPlan, PlacementError> {
+    solve_placement_with(input, true)
+}
+
+fn solve_placement_with(
+    input: &PlacementInput,
+    prefer_groups: bool,
+) -> Result<PlacementPlan, PlacementError> {
     assert!(
         !input.devices.is_empty(),
         "invariant violated: solve_placement requires at least one device"
@@ -2684,8 +2702,11 @@ pub fn solve_placement(input: &PlacementInput) -> Result<PlacementPlan, Placemen
     let mut best: Option<(f64, PlacementPlan)> = None;
     let mut candidates_evaluated = 0usize;
 
-    let mut consider = |candidate: &[usize], link: Option<&LinkCurve>| {
-        candidates_evaluated += 1;
+    let consider = |best: &mut Option<(f64, PlacementPlan)>,
+                    candidates_evaluated: &mut usize,
+                    candidate: &[usize],
+                    link: Option<&LinkCurve>| {
+        *candidates_evaluated += 1;
         let Some((score, plan)) = evaluate_candidate(
             input,
             candidate,
@@ -2697,7 +2718,7 @@ pub fn solve_placement(input: &PlacementInput) -> Result<PlacementPlan, Placemen
         ) else {
             return;
         };
-        let beats = match &best {
+        let beats = match &*best {
             None => true,
             Some((best_score, best_plan)) => {
                 if score < *best_score - 1e-12 {
@@ -2714,15 +2735,25 @@ pub fn solve_placement(input: &PlacementInput) -> Result<PlacementPlan, Placemen
             }
         };
         if beats {
-            best = Some((score, plan));
+            *best = Some((score, plan));
         }
     };
 
-    for &idx in &sorted_indices {
-        consider(&[idx], None);
+    if prefer_groups {
+        for (group, link) in &input.group_links {
+            consider(&mut best, &mut candidates_evaluated, group, Some(link));
+        }
+        if let Some((_, plan)) = best {
+            return Ok(plan);
+        }
     }
-    for (group, link) in &input.group_links {
-        consider(group, Some(link));
+    for &idx in &sorted_indices {
+        consider(&mut best, &mut candidates_evaluated, &[idx], None);
+    }
+    if !prefer_groups {
+        for (group, link) in &input.group_links {
+            consider(&mut best, &mut candidates_evaluated, group, Some(link));
+        }
     }
 
     best.map(|(_, plan)| plan)
@@ -5665,6 +5696,42 @@ mod tests {
     ///   (`22 us`): real TP prefill beats 1 GPU while decode still prefers 1 GPU ->
     ///   `FullModelOverlap` funds rank-0 decode (0 ARs) + 2-GPU sharded prefill.
     /// - Also verifies two-regime `LinkCurve::seconds` on each side of `128 KiB`.
+    #[test]
+    fn prefer_groups_shares_model_across_gpus_when_single_gpu_scores_faster() {
+        // Same setup where the default solver keeps an 8B model on one GPU over
+        // HostStaged PCIe: the prefer-groups solver must use both GPUs, and must
+        // still fall back to one GPU when no group link is offered.
+        let model = ModelGeometry::dense(4096, 14336, 8, 32, 32, 128256, 0.5625, 256);
+        let host_link = LinkCurve::two_regime(
+            InterconnectKind::HostStaged,
+            LINK_REGIME_CROSSOVER_BYTES,
+            LinkRegime::new(22e-6, 12e9),
+            LinkRegime::new(25e-6, 24.69e9),
+            20e-6,
+        );
+        let input = PlacementInput::two_device(
+            [rtx_5090(32), rtx_5090(32)],
+            host_link,
+            model.clone(),
+            2 * GIB,
+            WorkloadPrior::default(),
+        );
+        let default_plan = solve_placement(&input).expect("default placement feasible");
+        assert!(default_plan.is_single_device());
+
+        let shared = solve_placement_prefer_groups(&input).expect("prefer-groups placement feasible");
+        assert_eq!(shared.active_devices.len(), 2, "got {:?}", shared.active_devices);
+
+        let single = solve_placement_prefer_groups(&PlacementInput::single_device(
+            rtx_5090(32),
+            model,
+            2 * GIB,
+            WorkloadPrior::default(),
+        ))
+        .expect("single-device fallback feasible");
+        assert!(single.is_single_device());
+    }
+
     #[test]
     fn small_8b_break_even_chooses_single_gpu_decode_and_multi_gpu_prefill() {
         // 8B-class Q4_K (~4.5 GB weights), 32 layers = 64 AllReduces.

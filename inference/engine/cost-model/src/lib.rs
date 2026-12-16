@@ -56,7 +56,7 @@ pub use lines::{FileLine, ReadLine, RecordLine};
 pub use miss_model::MissModel;
 pub use placement::{
     apportion_weighted, attention_q_head_align, break_even, expected_attention_kv_range,
-    partition_experts, partition_recurrent_heads, price_expert_owned, solve_placement,
+    partition_experts, partition_recurrent_heads, price_expert_owned, solve_placement, solve_placement_prefer_groups,
     validate_attention_head_partition, validate_attention_q_range_for_layer,
     validate_expert_partition, validate_recurrent_head_partition, AttentionLayerGeometry,
     AttentionPlacement, BreakEvenAnalysis, DeviceCapability, DeviceFfnResidency, ExpertOwnedPrice,

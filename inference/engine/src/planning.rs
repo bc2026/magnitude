@@ -2730,7 +2730,29 @@ pub fn plan_mesh_execution<C: HeldCharge>(
             }
         };
 
-    let (placement, primary_draft) = match magnitude_cost_model::solve_placement(&input) {
+    // `MAGNITUDE_PREFER_MULTI_GPU=1`: when the selected devices can share the model,
+    // use them even if the cost model predicts one GPU (plus host streaming) is faster.
+    let prefer_multi_gpu = selected.len() >= 2
+        && std::env::var("MAGNITUDE_PREFER_MULTI_GPU")
+            .map(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
+    let solved = if prefer_multi_gpu {
+        magnitude_cost_model::solve_placement_prefer_groups(&input)
+    } else {
+        magnitude_cost_model::solve_placement(&input)
+    };
+    if prefer_multi_gpu {
+        match &solved {
+            Ok(p) => tracing::info!(
+                devices = ?p.active_devices,
+                streamed_experts = p.streamed_experts,
+                "MAGNITUDE_PREFER_MULTI_GPU: placement chose {} device(s)",
+                p.active_devices.len()
+            ),
+            Err(e) => tracing::info!(error = %e, "MAGNITUDE_PREFER_MULTI_GPU: placement failed"),
+        }
+    }
+    let (placement, primary_draft) = match solved {
         Ok(placement) if !placement.is_single_device() => (placement, None),
         Ok(placement) => {
             let rank0_idx = placement.rank0_device();
